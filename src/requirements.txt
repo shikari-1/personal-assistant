@@ -1,0 +1,8 @@
+# Third-party Python dependencies bundled into the Lambda deployment package.
+#
+# NOTE: boto3 and botocore are pre-installed in the AWS Lambda Python 3.12 runtime,
+# so you do NOT need to list them here (keeping the package small and builds fast).
+#
+# If your live Lambda code imports external packages (for example `requests`),
+# add them below (one per line, pinned if desired), e.g.:
+# requests==2.32.3

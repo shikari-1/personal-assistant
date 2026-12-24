@@ -1,0 +1,193 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless AI Personal Assistant (Telegram + API Gateway HTTP API + Lambda +
+  Bedrock Nova Pro + DynamoDB + EventBridge Scheduler).
+
+Parameters:
+  FunctionName:
+    Type: String
+    Default: personal-assistant-backend
+    Description: >
+      Explicit Lambda function name. Used to construct a deterministic ARN in
+      EventBridgeSchedulerRole to avoid a CloudFormation circular dependency.
+
+  DynamoDBTableName:
+    Type: String
+    Default: TelegramBotMemory-Prod
+    Description: Name for the SAM-managed DynamoDB conversation memory table.
+
+  SchedulerGroupName:
+    Type: String
+    Default: default
+    Description: EventBridge Scheduler group name where one-time reminders are created.
+
+  TelegramBotToken:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /personal-assistant/prod/telegram-bot-token
+    NoEcho: true
+    Description: SSM Parameter Store path (type String) holding the Telegram Bot token.
+
+  AllowedUserId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /personal-assistant/prod/allowed-user-id
+    NoEcho: true
+    Description: SSM Parameter Store path (type String) holding the allowed Telegram chat_id.
+
+  TelegramWebhookSecret:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /personal-assistant/prod/telegram-webhook-secret
+    NoEcho: true
+    Description: SSM Parameter Store path (type String) holding the Telegram webhook secret token.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Timeout: 30
+    MemorySize: 256
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Conversation Memory (DynamoDB)
+  # ---------------------------------------------------------------------------
+  MemoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref DynamoDBTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: chat_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: chat_id
+          KeyType: HASH
+
+  # ---------------------------------------------------------------------------
+  # 2. EventBridge Scheduler Execution Role
+  #    Uses a deterministic !Sub ARN instead of !GetAtt AssistantFunction.Arn
+  #    to break the circular dependency:
+  #      AssistantFunction -> EventBridgeSchedulerRole -> AssistantFunction
+  # ---------------------------------------------------------------------------
+  EventBridgeSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref "AWS::AccountId"
+      Policies:
+        - PolicyName: InvokeAssistantLambda
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}"
+
+  # ---------------------------------------------------------------------------
+  # 3. CloudWatch Log Group (14-day retention to stay within the $1/mo budget)
+  # ---------------------------------------------------------------------------
+  AssistantLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${FunctionName}"
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------------
+  # 4. HTTP API Gateway (with Rate 2 req/s, Burst 5 throttling)
+  # ---------------------------------------------------------------------------
+  BotHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 2
+        ThrottlingBurstLimit: 5
+
+  # ---------------------------------------------------------------------------
+  # 5. Unified Compute (Telegram Webhook + EventBridge Reminder Trigger)
+  # ---------------------------------------------------------------------------
+  AssistantFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AssistantLogGroup
+    Properties:
+      FunctionName: !Ref FunctionName
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Description: Handles Telegram webhook messages and EventBridge scheduled reminders.
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
+          ALLOWED_USER_ID: !Ref AllowedUserId
+          TELEGRAM_WEBHOOK_SECRET: !Ref TelegramWebhookSecret
+          EVENTBRIDGE_ROLE_ARN: !GetAtt EventBridgeSchedulerRole.Arn
+          DYNAMODB_TABLE_NAME: !Ref MemoryTable
+      Policies:
+        - Statement:
+            - Sid: DynamoDBMemoryAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+              Resource: !GetAtt MemoryTable.Arn
+
+            - Sid: BedrockConverseAccess
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.amazon.nova-pro-v1:0"
+                - "arn:aws:bedrock:*::foundation-model/amazon.nova-pro-v1:0"
+
+            - Sid: EventBridgeSchedulerCreate
+              Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+              Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${SchedulerGroupName}/*"
+
+            - Sid: PassSchedulerExecutionRole
+              Effect: Allow
+              Action:
+                - iam:PassRole
+              Resource: !GetAtt EventBridgeSchedulerRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: scheduler.amazonaws.com
+      Events:
+        TelegramWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BotHttpApi
+            Path: /webhook
+            Method: POST
+
+Outputs:
+  WebhookUrl:
+    Description: Set this as your Telegram Bot webhook URL (POST /webhook).
+    Value: !Sub "https://${BotHttpApi}.execute-api.${AWS::Region}.amazonaws.com/webhook"
+
+  FunctionArn:
+    Description: ARN of the SAM-managed Lambda function.
+    Value: !GetAtt AssistantFunction.Arn
+
+  MemoryTableName:
+    Description: Name of the SAM-managed DynamoDB memory table.
+    Value: !Ref MemoryTable
+
+  EventBridgeRoleArn:
+    Description: ARN of the EventBridge Scheduler execution role.
+    Value: !GetAtt EventBridgeSchedulerRole.Arn

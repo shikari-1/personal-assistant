@@ -1,0 +1,59 @@
+name: Deploy Personal Assistant
+
+on:
+  # Manual trigger only while deploying locally; add `push: { branches: [main] }`
+  # after configuring AWS OIDC and the AWS_DEPLOY_ROLE_ARN repo variable.
+  workflow_dispatch:
+
+# Required so GitHub Actions can request a short-lived OIDC token (no AWS keys needed).
+permissions:
+  id-token: write
+  contents: read
+
+# Prevent two deployments from racing against the same CloudFormation stack.
+concurrency:
+  group: deploy-personal-assistant-prod
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: personal-assistant-prod
+
+jobs:
+  deploy:
+    name: Build & Deploy (AWS SAM)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up AWS SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate SAM template
+        run: sam validate --lint
+
+      - name: Build SAM application
+        run: sam build
+
+      - name: Deploy to AWS
+        run: >
+          sam deploy
+          --stack-name "$STACK_NAME"
+          --region "$AWS_REGION"
+          --resolve-s3
+          --capabilities CAPABILITY_IAM
+          --no-confirm-changeset
+          --no-fail-on-empty-changeset
