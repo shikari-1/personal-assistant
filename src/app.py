@@ -67,7 +67,22 @@ def build_bedrock_messages(history, new_user_text, new_user_ts):
         if not text:
             continue
         ts = msg.get('ts')
-        formatted = f"[{ts}] {text}" if ts else text
+        # Put timestamps only on user turns so the LLM never mimics timestamp
+        # prefixes or merged log lines in its own assistant replies.
+        if role == 'user' and ts:
+            formatted = f"[{ts}] {text}"
+        elif msg.get('kind') == 'reminder':
+            note = f"(Sent reminder at {ts}: {text})" if ts else f"(Sent reminder: {text})"
+            if not turns:
+                leading_assistant_notes.append(note)
+                continue
+            if turns[-1]['role'] == 'user':
+                turns[-1]['text'] += f"\n\n{note}"
+            else:
+                turns.append({'role': 'user', 'text': note})
+            continue
+        else:
+            formatted = text
 
         if not turns:
             if role == 'assistant':
