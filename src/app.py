@@ -313,7 +313,7 @@ Your output MUST always follow this exact structure split by a unique delimiter 
   "computed_timestamp": "24-hour ISO 8601 local time YYYY-MM-DDTHH:MM:SS (no timezone suffix; e.g., 00:53:00 for 12:53 AM, 12:53:00 for 12:53 PM) or null",
   "intent": "create_reminder" or "conversational"
 }}
-Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24-hour time relative to {live_iso}. Never emit internal tags like [SYSTEM NOTIFICATION: ...] or timestamps in your reply text.
+Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24-hour time relative to {live_iso}. Never emit internal tags like [SYSTEM NOTIFICATION: ...] or timestamps in your reply text. When setting a reminder, only briefly confirm it is scheduled — do not include or preview what will be said in the reminder message itself.
 """
 
     messages = build_bedrock_messages(history, user_text, live_iso)
