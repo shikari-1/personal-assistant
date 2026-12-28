@@ -18,7 +18,10 @@ table = dynamodb.Table(TABLE_NAME)
 scheduler_client = boto3.client('scheduler', region_name='us-east-1')
 
 MODEL_ID = "us.amazon.nova-pro-v1:0"
-MAX_HISTORY = 10 
+MAX_HISTORY = 40
+COMPACT_KEEP_RECENT = 20
+REMINDER_CONTEXT_MESSAGES = 10
+TIMEZONE_NAME = "Asia/Kolkata"
 
 # Grab configurations securely from environment
 TELEGRAM_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
@@ -30,40 +33,158 @@ PROTOCOL = "https"
 DOMAIN = "api.telegram.org"
 TELEGRAM_URL = f"{PROTOCOL}://{DOMAIN}/bot{TELEGRAM_TOKEN}/sendMessage"
 
-def get_chat_history(chat_id):
-    """Retrieves conversation history from DynamoDB."""
+def get_now_ist():
+    """Returns current timezone-aware datetime in IST plus formatted strings."""
+    now = datetime.now(zoneinfo.ZoneInfo(TIMEZONE_NAME))
+    return (
+        now,
+        now.strftime("%A, %B %d, %Y"),
+        now.strftime("%I:%M %p IST"),
+        now.strftime("%Y-%m-%dT%H:%M:%S"),
+    )
+
+def format_history_line(msg):
+    """Formats a single history dict into a readable line with optional timestamp."""
+    role = msg.get('role', 'user')
+    text = msg.get('text', '')
+    if msg.get('kind') == 'reminder':
+        role = 'assistant (reminder sent)'
+    ts = msg.get('ts')
+    if ts:
+        return f"[{ts}] {role}: {text}"
+    return f"{role}: {text}"
+
+def build_bedrock_messages(history, new_user_text, new_user_ts):
+    """Builds strict alternating user/assistant messages for Bedrock Converse API."""
+    turns = []
+    leading_assistant_notes = []
+
+    for msg in history:
+        role = msg.get('role')
+        if role not in ('user', 'assistant'):
+            continue
+        text = msg.get('text', '').strip()
+        if not text:
+            continue
+        ts = msg.get('ts')
+        formatted = f"[{ts}] {text}" if ts else text
+
+        if not turns:
+            if role == 'assistant':
+                # Bedrock Converse requires the first turn to have role 'user'
+                leading_assistant_notes.append(formatted)
+                continue
+            turns.append({'role': 'user', 'text': formatted})
+        elif turns[-1]['role'] == role:
+            # Merge consecutive turns with the same role (e.g. reminder + reminder)
+            turns[-1]['text'] += f"\n\n{formatted}"
+        else:
+            turns.append({'role': role, 'text': formatted})
+
+    new_formatted = f"[{new_user_ts}] {new_user_text}"
+    if leading_assistant_notes:
+        notes_block = "\n\n".join(leading_assistant_notes)
+        prefix = f"(Prior assistant note(s):\n{notes_block})\n\n"
+        if turns and turns[0]['role'] == 'user':
+            turns[0]['text'] = prefix + turns[0]['text']
+        else:
+            new_formatted = prefix + new_formatted
+
+    if turns and turns[-1]['role'] == 'user':
+        turns[-1]['text'] += f"\n\n{new_formatted}"
+    else:
+        turns.append({'role': 'user', 'text': new_formatted})
+
+    return [{'role': t['role'], 'content': [{'text': t['text']}]} for t in turns]
+
+def get_memory(chat_id):
+    """Retrieves conversation history and rolling summary from DynamoDB."""
     try:
         response = table.get_item(Key={'chat_id': str(chat_id)})
         if 'Item' in response:
-            return response['Item'].get('history', [])
+            item = response['Item']
+            return {
+                'history': item.get('history', []),
+                'running_summary': item.get('running_summary', ''),
+            }
     except Exception as e:
         print(f"DEBUG DynamoDB Read Error: {str(e)}")
-    return []
+    return {'history': [], 'running_summary': ''}
 
-def save_chat_history(chat_id, history):
-    """Saves updated conversation history back to DynamoDB."""
+def save_memory(chat_id, history, running_summary=None, updated_at=None):
+    """Updates conversation history (and optionally running_summary) without wiping other attributes."""
     try:
-        table.put_item(Item={
-            'chat_id': str(chat_id),
-            'history': history[-MAX_HISTORY:]
-        })
+        expr_parts = ['#h = :h']
+        expr_names = {'#h': 'history'}
+        expr_values = {':h': history[-MAX_HISTORY:]}
+
+        if running_summary is not None:
+            expr_parts.append('running_summary = :s')
+            expr_values[':s'] = running_summary
+
+        if updated_at:
+            expr_parts.append('updated_at = :u')
+            expr_values[':u'] = updated_at
+
+        table.update_item(
+            Key={'chat_id': str(chat_id)},
+            UpdateExpression='SET ' + ', '.join(expr_parts),
+            ExpressionAttributeNames=expr_names,
+            ExpressionAttributeValues=expr_values,
+        )
     except Exception as e:
         print(f"DEBUG DynamoDB Write Error: {str(e)}")
 
-def generate_llm_text(system_prompt, user_content):
-    """Generic helper to query Bedrock Nova Pro."""
-    conversation = [{"role": "user", "content": [{"text": user_content}]}]
+def generate_llm_response(system_prompt, messages, max_tokens=500, temperature=0.3):
+    """Queries Bedrock Converse API with structured multi-turn messages."""
     try:
         response = bedrock_client.converse(
             modelId=MODEL_ID,
-            messages=conversation,
+            messages=messages,
             system=[{"text": system_prompt}],
-            inferenceConfig={"maxTokens": 500, "temperature": 0.3}
+            inferenceConfig={"maxTokens": max_tokens, "temperature": temperature}
         )
         return response["output"]["message"]["content"][0]["text"]
     except Exception as e:
         print(f"DEBUG Bedrock Call Error: {str(e)}")
         return None
+
+def generate_llm_text(system_prompt, user_content, max_tokens=500, temperature=0.3):
+    """Single-turn helper wrapper around Bedrock Converse API."""
+    conversation = [{"role": "user", "content": [{"text": user_content}]}]
+    return generate_llm_response(system_prompt, conversation, max_tokens=max_tokens, temperature=temperature)
+
+def compact_memory_if_needed(chat_id, history, running_summary, live_iso):
+    """Summarizes oldest turns into running_summary when history exceeds MAX_HISTORY."""
+    if len(history) <= MAX_HISTORY:
+        return history, running_summary
+
+    to_compact = history[:-COMPACT_KEEP_RECENT]
+    kept = history[-COMPACT_KEEP_RECENT:]
+    transcript = "\n".join(format_history_line(m) for m in to_compact)
+
+    compaction_prompt = (
+        "You maintain a concise rolling memory summary for a personal AI assistant. "
+        "Merge the existing summary (if any) with the older conversation excerpt below. "
+        "Preserve durable facts, user preferences, ongoing projects, people, commitments, "
+        "and important reminder outcomes. Drop filler and small talk. "
+        "Keep the summary factual, under 250 words, in concise bullet points. "
+        "Output ONLY the updated summary."
+    )
+    user_payload = (
+        f"Existing summary:\n{running_summary or '(none)'}\n\n"
+        f"Older messages to fold in:\n{transcript}"
+    )
+
+    new_summary = generate_llm_text(compaction_prompt, user_payload, max_tokens=400, temperature=0.2)
+    if new_summary:
+        new_summary = new_summary.strip()
+        save_memory(chat_id, kept, running_summary=new_summary, updated_at=live_iso)
+        print(f"MEMORY COMPACTED: Folded {len(to_compact)} messages; kept {len(kept)} raw.")
+        return kept, new_summary
+
+    print("DEBUG Compaction skipped due to empty/failed LLM summary; trimming to MAX_HISTORY.")
+    return history[-MAX_HISTORY:], running_summary
 
 def send_telegram_reply(chat_id, text):
     """Sends a text message back to the user via Telegram (falls back to plain text on Markdown 400)."""
@@ -100,27 +221,46 @@ def handle_scheduler_reminder(event):
     """Executes when EventBridge triggers an alarm."""
     chat_id = event.get('chat_id')
     task = event.get('task')
-    
+    _, live_date, live_time, live_iso = get_now_ist()
+
     print(f"ALARM TRIGGERED: Processing scheduled reminder for task: {task}")
-    
-    history = get_chat_history(chat_id)
-    
-    SYSTEM_PROMPT = """
+
+    memory = get_memory(chat_id)
+    history = memory['history']
+    running_summary = memory['running_summary']
+
+    recent_context = "\n".join(format_history_line(m) for m in history[-REMINDER_CONTEXT_MESSAGES:])
+    summary_section = running_summary if running_summary else "(no prior summary yet)"
+
+    SYSTEM_PROMPT = f"""
 You are a proactive personal assistant delivering a scheduled reminder.
-Generate a short, engaging, and professional nudge based on the task provided.
-Weave in a highly contextual assistant personality. Keep it under 2 sentences for notification screens.
-Do not wrap in markdown code blocks or add introductory preamble.
+Current time: {live_date}, {live_time} (24-hour ISO local time: {live_iso}).
+
+Use the long-term memory summary and recent conversation below to make the reminder specific,
+helpful, and naturally contextual (reference why it matters or what the user mentioned if relevant).
+Keep it under 2 sentences for notification screens. Do not wrap in markdown code blocks or add preamble.
+
+Long-term memory summary:
+{summary_section}
 """
-    user_payload = f"Deliver reminder for this scheduled task: {task}"
-    flavored_reminder = generate_llm_text(SYSTEM_PROMPT, user_payload)
-    
+    user_payload = (
+        f"Recent conversation context:\n{recent_context or '(none)'}\n\n"
+        f"Deliver reminder for this scheduled task: {task}"
+    )
+    flavored_reminder = generate_llm_text(SYSTEM_PROMPT, user_payload, max_tokens=200, temperature=0.4)
+
     if not flavored_reminder:
-        flavored_reminder = f"⏰ **Reminder:** {task}"
-        
+        flavored_reminder = f"⏰ Reminder: {task}"
+
     send_telegram_reply(chat_id, flavored_reminder)
-    
-    history.append({"role": "assistant", "text": f"[SYSTEM NOTIFICATION: User was proactively reminded: '{flavored_reminder}']"})
-    save_chat_history(chat_id, history)
+
+    history.append({
+        "role": "assistant",
+        "text": flavored_reminder,
+        "ts": live_iso,
+        "kind": "reminder",
+    })
+    save_memory(chat_id, history, updated_at=live_iso)
     print("Memory updated with reminder event.")
 
 def handle_user_message(body, context):
@@ -137,17 +277,18 @@ def handle_user_message(body, context):
     ):
         print(f"SECURITY BLOCK: Unauthorized Chat ID {chat_id} / Sender ID {sender_id}")
         return
-        
-    ist_zone = zoneinfo.ZoneInfo("Asia/Kolkata")
-    now = datetime.now(ist_zone)
-    live_date = now.strftime("%A, %B %d, %Y")
-    live_time = now.strftime("%I:%M %p IST")
-    live_iso = now.strftime("%Y-%m-%dT%H:%M:%S")
+
+    _, live_date, live_time, live_iso = get_now_ist()
+    memory = get_memory(chat_id)
+    history = memory['history']
+    running_summary = memory['running_summary']
+
+    summary_block = f"\nLong-term memory summary of earlier conversations:\n{running_summary}\n" if running_summary else ""
 
     SYSTEM_PROMPT = f"""
 You are an advanced personal assistant with dual capabilities: natural conversation and structured reminder parsing.
 Current context: Today is {live_date}, {live_time} (24-hour ISO local time: {live_iso}).
-
+{summary_block}
 Your output MUST always follow this exact structure split by a unique delimiter sequence (===EXTRACTION===):
 [Your natural, human-friendly response to the user here]
 ===EXTRACTION===
@@ -157,17 +298,11 @@ Your output MUST always follow this exact structure split by a unique delimiter 
   "computed_timestamp": "24-hour ISO 8601 local time YYYY-MM-DDTHH:MM:SS (no timezone suffix; e.g., 00:53:00 for 12:53 AM, 12:53:00 for 12:53 PM) or null",
   "intent": "create_reminder" or "conversational"
 }}
-Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24-hour time relative to {live_iso}.
+Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24-hour time relative to {live_iso}. Never emit internal tags like [SYSTEM NOTIFICATION: ...] or timestamps in your reply text.
 """
-    
-    history = get_chat_history(chat_id)
-    
-    conversation_str = ""
-    for msg in history:
-        conversation_str += f"{msg['role']}: {msg['text']}\n"
-    conversation_str += f"user: {user_text}"
 
-    raw_ai_output = generate_llm_text(SYSTEM_PROMPT, conversation_str)
+    messages = build_bedrock_messages(history, user_text, live_iso)
+    raw_ai_output = generate_llm_response(SYSTEM_PROMPT, messages)
     if not raw_ai_output:
         send_telegram_reply(chat_id, "⚠️ Couldn't reach the AI model right now. Check CloudWatch logs.")
         return
@@ -177,15 +312,15 @@ Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24
         human_message = human_message.strip()
         try:
             metadata = json.loads(extraction_str.strip())
-        except:
+        except Exception:
             metadata = {"intent": "conversational"}
     else:
         human_message = raw_ai_output
         metadata = {"intent": "conversational"}
-            
-    history.append({"role": "user", "text": user_text})
-    history.append({"role": "assistant", "text": human_message})
-    save_chat_history(chat_id, history)
+
+    history.append({"role": "user", "text": user_text, "ts": live_iso})
+    history.append({"role": "assistant", "text": human_message, "ts": live_iso})
+    save_memory(chat_id, history, updated_at=live_iso)
     
     # -------------------------------------------------------------
     # EVENTBRIDGE SCHEDULER INTEGRATION
@@ -212,7 +347,7 @@ Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24
                 scheduler_client.create_schedule(
                     Name=schedule_name,
                     ScheduleExpression=f"at({clean_timestamp})",
-                    ScheduleExpressionTimezone="Asia/Kolkata",
+                    ScheduleExpressionTimezone=TIMEZONE_NAME,
                     FlexibleTimeWindow={'Mode': 'OFF'},
                     ActionAfterCompletion='DELETE',
                     Target={
@@ -229,8 +364,11 @@ Rules: No markdown wrappers around JSON. Always compute computed_timestamp in 24
              formatted_reply = f"⚠️ {human_message}\n\n*(System Error: Missing timestamp or EVENTBRIDGE_ROLE_ARN)*"
     else:
         formatted_reply = human_message
-        
+
     send_telegram_reply(chat_id, formatted_reply)
+
+    # Compact after replying so the user never waits on a second LLM call
+    compact_memory_if_needed(chat_id, history, running_summary, live_iso)
 
 # =====================================================================
 # MAIN ENTRY POINT
